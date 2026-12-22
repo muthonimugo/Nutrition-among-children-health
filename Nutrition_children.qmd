@@ -1,0 +1,295 @@
+---
+title: "Child Health Surveillance: Diarrhoea and Wasting"
+subtitle: "Comparing counties and survey rounds, with a KDHS 2022 benchmark"
+author: "Maureen Mugo"
+date: today
+format:
+  html:
+    theme: cosmo
+    toc: true
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+# Summary
+
+This report answers five questions:
+
+1.  How can we store and summarise the survey data in a database?
+2.  How common is recent diarrhoea in each county and survey round?
+3.  Has diarrhoea changed between rounds, or could the difference be chance?
+4.  Is diarrhoea linked to wasting?
+5.  How does wasting in this survey compare with KDHS 2022?
+
+The main answers are in the [Conclusion](#sec-conclusion).
+
+# Data sources
+
+| Source | What it gives us |
+|:---|:---|
+| `kids_data_with_kdhs2022.csv` | One row per child: county, survey round, cluster, weight, age, wealth quintile, diarrhoea and wasting. |
+| Kenya Demographic and Health Survey (KDHS) 2022 | County wasting percentages, already in the column `kdhs22_county_wasted_pct`. |
+
+KDHS citation: Kenya National Bureau of Statistics and ICF (2023). *Kenya Demographic and Health Survey 2022*. Nairobi, Kenya, and Rockville, Maryland, USA.
+
+# Key concepts
+
+| Concept | In simple words | Where used |
+|:---|:---|:---|
+| Data management | Keeping data in a database and asking it questions with SQL | @sec-database |
+| Disease surveillance | Regularly tracking how common an illness is, where and when | @sec-surveillance |
+| Stratified cluster sampling | Each county is a stratum. Groups of children (clusters) are sampled within it | @sec-surveillance |
+| Survey weights | Some children stand for more of the population than others | All estimates |
+| Prevalence | The percentage of children who have a condition | @sec-surveillance |
+| 95% confidence interval (CI) | The range of values that fits reasonably well with the data | Charts and tables |
+| Data visualisation | Using charts to show patterns quickly | @sec-surveillance, @sec-benchmark |
+| Hypothesis test and p-value | A small p-value means the difference would be unusual if there were no real change | @sec-change |
+| Multiple comparisons | Testing many counties raises the chance of a false alarm, so we adjust | @sec-change |
+| Logistic regression | Measures a link while holding other factors constant | @sec-model |
+| Benchmarking | Comparing our results with a trusted reference | @sec-benchmark |
+
+# Setup
+
+```{r}
+#| label: setup
+library(DBI)
+library(survey)
+library(ggplot2)
+library(knitr)
+
+# If a stratum has only one cluster, still calculate a standard error
+options(survey.lonely.psu = "adjust")
+
+# Format p-values for reading
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("= %.3f", p))
+
+kids <- read.csv("C:/Users/PC/Downloads/kids_data_with_kdhs2022.csv")
+con  <- dbConnect(RSQLite::SQLite(), "kids.sqlite")
+```
+
+# Question 1: From CSV to database {#sec-database}
+
+**Method:** save the CSV as a table in an SQLite database, then count children by county and round.
+
+```{r}
+#| label: database
+dbWriteTable(con, "kids", kids, overwrite = TRUE)
+
+counts <- dbGetQuery(con, "
+  SELECT county, svy_round, COUNT(*) AS n
+  FROM kids
+  GROUP BY county, svy_round
+  ORDER BY county, svy_round")
+
+kable(counts, col.names = c("County", "Survey round", "Children"))
+```
+
+**Result:** the data hold `r nrow(kids)` children, `r ncol(kids)` variables, `r length(unique(kids$county))` counties and `r length(unique(kids$svy_round))` survey rounds.
+
+**Interpretation:** group sizes range from `r min(counts$n)` to `r max(counts$n)` children. Smaller groups give less precise estimates (wider confidence intervals).
+
+# Question 2: Diarrhoea surveillance {#sec-surveillance}
+
+**Method:** describe the sampling design (clusters, county strata, weights), then estimate weighted prevalence.
+
+```{r}
+#| label: prevalence
+dat <- dbGetQuery(con, "SELECT * FROM kids")
+
+des <- svydesign(ids = ~cluster, strata = ~county,
+                 weights = ~weight, data = dat)
+
+prev <- svyby(~diarrhoea, ~county + svy_round, des, svyciprop,
+              method = "logit", vartype = "ci", na.rm = TRUE)
+
+overall <- svyby(~diarrhoea, ~svy_round, des, svyciprop,
+                 method = "logit", vartype = "ci", na.rm = TRUE)
+
+prev_table <- data.frame(
+  County = prev$county,
+  Round  = prev$svy_round,
+  Prevalence = sprintf("%.1f%%", 100 * prev$diarrhoea),
+  CI = sprintf("%.1f to %.1f", 100 * prev$ci_l, 100 * prev$ci_u))
+
+kable(prev_table, col.names = c("County", "Round", "Prevalence", "95% CI (%)"))
+
+top <- prev[which.max(prev$diarrhoea), ]
+low <- prev[which.min(prev$diarrhoea), ]
+```
+
+```{r}
+#| label: fig-prevalence
+#| fig-cap: "Weighted diarrhoea prevalence with 95% confidence intervals"
+#| fig-height: 6
+dodge <- position_dodge(width = 0.6)
+
+ggplot(prev, aes(reorder(county, diarrhoea), diarrhoea, colour = factor(svy_round))) +
+  geom_linerange(aes(ymin = 0, ymax = diarrhoea), position = dodge) +
+  geom_point(size = 3.5, position = dodge) +
+  geom_errorbar(aes(ymin = ci_l, ymax = ci_u), width = 0.2,
+                alpha = 0.4, position = dodge) +
+  coord_flip() +
+  scale_y_continuous(labels = function(x) paste0(100 * x, "%")) +
+  labs(x = NULL, y = "Prevalence", colour = "Round") +
+  theme_minimal()
+```
+
+**Result:** the highest prevalence was in **`r top$county`** (round `r top$svy_round`, `r sprintf("%.1f%%", 100 * top$diarrhoea)`). The lowest was in **`r low$county`** (round `r low$svy_round`, `r sprintf("%.1f%%", 100 * low$diarrhoea)`).
+
+**Overall by round:** `r paste(sprintf("round %s: %.1f%%", overall$svy_round, 100 * overall$diarrhoea), collapse = "; ")`.
+
+**Interpretation:** counties with high prevalence may need attention first. Where confidence intervals overlap a lot, do not be too sure about the ranking.
+
+# Question 3: Is the change real? {#sec-change}
+
+**Method:** Rao-Scott adjusted chi-square test, which is a chi-square test that allows for the sampling design.
+
+- **Null hypothesis:** diarrhoea prevalence is the same in both rounds.
+- **Decision rule:** a p-value below 0.05 is evidence of a change.
+- **Holm adjustment:** makes the county tests stricter because we run several.
+
+```{r}
+#| label: tests
+chi <- svychisq(~diarrhoea + svy_round, des)
+
+counties <- sort(unique(dat$county))
+p_raw <- sapply(counties, function(k)
+  svychisq(~diarrhoea + svy_round, subset(des, county == k))$p.value)
+
+tests <- data.frame(county = counties,
+                    p_raw  = unname(p_raw),
+                    p_holm = unname(p.adjust(p_raw, method = "holm")))
+
+kable(tests, digits = 4,
+      col.names = c("County", "Unadjusted p-value", "Holm-adjusted p-value"))
+
+changed <- tests$county[which(tests$p_holm < 0.05)]
+change_text <- if (length(changed) == 0) {
+  "no county showed clear evidence of change after adjustment"
+} else {
+  paste("there was evidence of change in", paste(changed, collapse = ", "))
+}
+overall_text <- if (chi$p.value < 0.05) {
+  "there is evidence that overall prevalence differs between rounds"
+} else {
+  "there is not enough evidence that overall prevalence differs between rounds"
+}
+```
+
+**Result:** for all counties together, p `r fmt_p(chi$p.value)`. For individual counties, `r change_text`.
+
+**Interpretation:** `r overall_text`. A large p-value does not prove that nothing changed. The sample may be too small to detect it. Use the chart in @sec-surveillance to see the direction of any change.
+
+# Question 4: Diarrhoea and wasting {#sec-model}
+
+**Method:** survey-weighted logistic regression. The outcome is wasting. We hold age, wealth and county constant.
+
+An **odds ratio (OR)** above 1 means higher odds of wasting, below 1 means lower odds, and 1 means no difference.
+
+```{r}
+#| label: model
+m <- svyglm(wasted ~ diarrhoea + age_months + factor(wealth_q) + county,
+            design = des, family = quasibinomial())
+
+or_table <- data.frame(exp(cbind(OR = coef(m), confint(m))),
+                       p = coef(summary(m))[, 4])
+
+kable(or_table, digits = 3,
+      col.names = c("Odds ratio", "Lower 95%", "Upper 95%", "p-value"))
+
+d <- or_table["diarrhoea", ]
+link_text <- if (d[[2]] > 1) {
+  "Children with recent diarrhoea had higher odds of wasting."
+} else if (d[[3]] < 1) {
+  "Children with recent diarrhoea had lower odds of wasting. This is unexpected, so check the data."
+} else {
+  "The data do not show a clear link between recent diarrhoea and wasting."
+}
+```
+
+**Result:** the odds ratio for diarrhoea was **`r sprintf("%.2f", d[[1]])`** (95% CI `r sprintf("%.2f", d[[2]])` to `r sprintf("%.2f", d[[3]])`, p `r fmt_p(d[[4]])`).
+
+**Interpretation:** `r link_text` This is an association, not proof of cause. Diarrhoea can lead to weight loss, but poorly nourished children also catch infections more easily.
+
+# Question 5: Benchmarking against KDHS 2022 {#sec-benchmark}
+
+**Method:** calculate weighted wasting per county with SQL and subtract the KDHS figure. A positive gap means this survey is higher than KDHS.
+
+```{r}
+#| label: benchmark
+bench <- dbGetQuery(con, "
+  SELECT county,
+         100.0 * SUM(wasted * weight) /
+           SUM(CASE WHEN wasted IS NOT NULL THEN weight END) AS survey_pct,
+         MAX(kdhs22_county_wasted_pct) AS kdhs_pct
+  FROM kids
+  GROUP BY county")
+
+ci <- svyby(~wasted, ~county, des, svyciprop,
+            method = "logit", vartype = "ci", na.rm = TRUE)
+
+bench <- merge(bench, ci[, c("county", "ci_l", "ci_u")], by = "county")
+bench$gap  <- bench$survey_pct - bench$kdhs_pct
+bench$low  <- 100 * bench$ci_l - bench$kdhs_pct
+bench$high <- 100 * bench$ci_u - bench$kdhs_pct
+bench <- bench[order(-bench$gap), ]
+
+kable(bench[, c("county", "survey_pct", "kdhs_pct", "gap", "low", "high")],
+      digits = 1, row.names = FALSE,
+      col.names = c("County", "Survey %", "KDHS %", "Gap", "Gap lower", "Gap upper"))
+
+above <- bench$county[which(bench$low > 0)]
+below <- bench$county[which(bench$high < 0)]
+list_or_none <- function(x) if (length(x)) paste(x, collapse = ", ") else "none"
+```
+
+```{r}
+#| label: fig-benchmark
+#| fig-cap: "Wasting: this survey minus KDHS 2022, with 95% confidence intervals"
+ggplot(bench, aes(reorder(county, gap), gap)) +
+  geom_segment(aes(xend = county, y = 0, yend = gap), colour = "grey60") +
+  geom_errorbar(aes(ymin = low, ymax = high), width = 0.2, alpha = 0.4) +
+  geom_point(aes(colour = gap > 0), size = 4, show.legend = FALSE) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  coord_flip() +
+  labs(x = NULL, y = "Gap (percentage points)") +
+  theme_minimal()
+```
+
+**Result:**
+
+- Clearly above KDHS: `r list_or_none(above)`.
+- Clearly below KDHS: `r list_or_none(below)`.
+
+**Interpretation:** if a county's interval crosses zero, its difference from KDHS could be due to sampling. Gaps may also come from differences in timing, season, ages covered or measurement methods.
+
+# Conclusion {#sec-conclusion}
+
+- **Diarrhoea:** the highest prevalence was in `r top$county` (round `r top$svy_round`).
+- **Change over time:** `r overall_text`. At county level, `r change_text`.
+- **Wasting:** `r link_text`
+- **Benchmark:** counties clearly above KDHS 2022 were: `r list_or_none(above)`.
+
+## Recommendations
+
+- Continue regular surveillance so that changes are noticed early.
+- Look first at counties with high diarrhoea or wasting, and check local data quality before acting.
+- Where results support it, combine diarrhoea care (ORS and zinc) with nutrition screening.
+
+## Limitations
+
+- The data show associations, not causes.
+- Diarrhoea is usually reported by caregivers, so some may forget or misreport.
+- The benchmark pools all survey rounds and treats the KDHS figures as exact.
+- The design uses county as the stratum. Confirm this matches how the sample was actually drawn.
+
+```{r}
+#| label: close
+#| include: false
+dbDisconnect(con)
+```
