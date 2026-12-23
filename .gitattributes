@@ -1,0 +1,4 @@
+*.html linguist-vendored=true
+*.qmd linguist-language=R
+*.qmd linguist-detectable=true
+*.sql linguist-detectable=true
